@@ -568,6 +568,62 @@ registrarPanambiSocialFotos(client, {
 
 // ============================================================
 
+// Experiencia conversacional: cola independiente por chat y espera acotada.
+function typingMs(name, fallback, min, max) {
+  const raw = process.env[name];
+  const value = raw && raw.trim() ? Number(raw) : fallback;
+  return Number.isFinite(value) ? Math.max(min, Math.min(max, Math.round(value))) : fallback;
+}
+const typingEnabled = process.env.PANAMBI_TYPING_ENABLED !== "false";
+const typingMin = typingMs("PANAMBI_TYPING_MIN_MS", 1500, 0, 15000);
+const typingMax = Math.max(typingMin, typingMs("PANAMBI_TYPING_MAX_MS", 12000, 0, 15000));
+const debounceMs = typingMs("PANAMBI_MESSAGE_DEBOUNCE_MS", 2000, 0, 5000);
+const chatsPendientes = new Map();
+const canalDisponible = (version) => whatsappReady && operativo && atencionAutomatica &&
+  !cambiandoConexion && version === versionAtencion;
+
+function encolarConversacion(msg, texto, version) {
+  const key = msg.from;
+  let cola = chatsPendientes.get(key);
+  if (!cola) {
+    cola = { items: [], running: false, timer: null };
+    chatsPendientes.set(key, cola);
+  }
+  // No mezclar adjuntos, mensajes citados ni referencias de productos.
+  const agrupable = msg.type === "chat" && !!texto && !msg.hasQuotedMsg && !extraerIdPublicacion(texto);
+  const ultimo = cola.items[cola.items.length - 1];
+  const ahora = Date.now();
+  if (typingEnabled && debounceMs && agrupable && ultimo?.agrupable &&
+      ultimo.version === version && ahora < ultimo.readyAt &&
+      ultimo.textos.length < 10 && ahora - ultimo.inicio < 5000) {
+    ultimo.msg = msg;
+    ultimo.textos.push(texto);
+    ultimo.readyAt = Math.min(ultimo.inicio + 5000, ahora + debounceMs);
+  } else {
+    if (ultimo) ultimo.readyAt = ahora;
+    cola.items.push({ msg, textos: [texto], version, agrupable, inicio: ahora,
+      readyAt: ahora + (typingEnabled && agrupable ? debounceMs : 0) });
+  }
+  avanzarCola(key, cola);
+}
+
+function avanzarCola(key, cola) {
+  if (cola.running) return;
+  clearTimeout(cola.timer);
+  const item = cola.items[0];
+  if (!item) { chatsPendientes.delete(key); return; }
+  const restante = item.readyAt - Date.now();
+  if (restante > 0) {
+    cola.timer = setTimeout(() => avanzarCola(key, cola), restante);
+    return;
+  }
+  cola.items.shift();
+  cola.running = true;
+  procesarConversacion(item.msg, item.textos.join("\n"), item.version, item.inicio)
+    .catch((error) => console.error("Error en cola Panambí:", error?.message))
+    .finally(() => { cola.running = false; avanzarCola(key, cola); });
+}
+
 client.on("message", async (msg) => {
   if (!atencionAutomatica || !operativo || cambiandoConexion) return;
   const versionAlRecibir = versionAtencion;
@@ -605,6 +661,30 @@ client.on("message", async (msg) => {
     mensajesProcesados.set(idMensaje, Date.now());
   }
 
+  encolarConversacion(msg, textoOriginal, versionAlRecibir);
+});
+
+async function procesarConversacion(msg, textoOriginal, versionAlRecibir, inicio) {
+  if (!canalDisponible(versionAlRecibir)) return;
+  let chat = null;
+  let typingTimer = null;
+  let typingActivo = false;
+  let typingEnCurso = null;
+  async function detenerTyping() {
+    clearInterval(typingTimer);
+    if (typingEnCurso) await typingEnCurso;
+    if (typingActivo && chat) {
+      typingActivo = false;
+      try { await chat.clearState(); } catch { /* presencia opcional */ }
+    }
+  }
+  function renovarTyping() {
+    if (!chat || typingEnCurso || !canalDisponible(versionAlRecibir)) return;
+    typingEnCurso = Promise.resolve().then(() => chat.sendStateTyping())
+      .then(() => { typingActivo = true; })
+      .catch(() => { /* no impedir la respuesta por un fallo de presencia */ })
+      .finally(() => { typingEnCurso = null; });
+  }
   try {
     const identidad = await obtenerIdentidadCliente(msg);
 
@@ -661,6 +741,15 @@ client.on("message", async (msg) => {
       console.log("🎙️ Transcripción:", entrada.transcripcion);
     }
 
+    if (!canalDisponible(versionAlRecibir)) return;
+    if (typingEnabled) {
+      try { chat = await msg.getChat(); } catch { /* presencia opcional */ }
+      renovarTyping();
+      typingTimer = setInterval(() => {
+        if (!canalDisponible(versionAlRecibir)) { void detenerTyping(); return; }
+        renovarTyping();
+      }, 8000);
+    }
     console.log("🤖 Consultando TuVendedor Back...");
 
     const response = await axios.post(
@@ -717,6 +806,17 @@ client.on("message", async (msg) => {
       return;
     }
 
+    if (typingEnabled) {
+      const variacion = process.env.PANAMBI_TYPING_RANDOM === "false" ? 1 : 0.85 + Math.random() * 0.3;
+      const objetivo = Math.max(typingMin, Math.min(typingMax,
+        Math.round((1500 + Array.from(String(respuesta)).length * 45) * variacion)));
+      const limite = inicio + objetivo;
+      while (Date.now() < limite && canalDisponible(versionAlRecibir)) {
+        await esperar(Math.min(250, Math.max(0, limite - Date.now())));
+      }
+    }
+    await detenerTyping();
+    if (!canalDisponible(versionAlRecibir)) return;
     await msg.reply(String(respuesta));
 
     console.log("✅ Respuesta enviada al cliente que escribió.");
@@ -740,9 +840,7 @@ client.on("message", async (msg) => {
     // no intentamos responder usando un contexto de Chromium ya destruido.
 
     if (
-      !whatsappReady ||
-      !operativo ||
-      !atencionAutomatica ||
+      !canalDisponible(versionAlRecibir) ||
       process.env.WA_DISABLE_ERROR_FALLBACK === "true" ||
       esErrorContextoNavegacion(error)
     ) {
@@ -754,6 +852,8 @@ client.on("message", async (msg) => {
     }
 
     try {
+      await detenerTyping();
+      if (!canalDisponible(versionAlRecibir)) return;
       await msg.reply(
         "Un momentito 😊 Estoy revisando tu consulta. En breve seguimos desde donde quedamos 🙌",
       );
@@ -764,8 +864,10 @@ client.on("message", async (msg) => {
         replyError?.message || String(replyError),
       );
     }
+  } finally {
+    await detenerTyping();
   }
-});
+}
 
 // ============================================================
 

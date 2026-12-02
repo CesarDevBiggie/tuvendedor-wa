@@ -26,6 +26,11 @@ services:
 
     environment:
       NODE_ENV: production
+      PANAMBI_TYPING_ENABLED: "true"
+      PANAMBI_TYPING_MIN_MS: "1500"
+      PANAMBI_TYPING_MAX_MS: "12000"
+      PANAMBI_TYPING_RANDOM: "true"
+      PANAMBI_MESSAGE_DEBOUNCE_MS: "2000"
       WA_DISABLE_ERROR_FALLBACK: "true"
 
       # =======================================================
@@ -73,6 +78,11 @@ services:
 
     environment:
       NODE_ENV: production
+      PANAMBI_TYPING_ENABLED: "true"
+      PANAMBI_TYPING_MIN_MS: "1500"
+      PANAMBI_TYPING_MAX_MS: "12000"
+      PANAMBI_TYPING_RANDOM: "true"
+      PANAMBI_MESSAGE_DEBOUNCE_MS: "2000"
       WA_MANAGER_PORT: "3200"
       WA_MANAGER_STATE_DIR: /var/lib/tuvendedor-wa-manager
       WA_LEGACY_BRIDGE_URL: http://tuvendedor_wa:3100
