@@ -670,19 +670,41 @@ async function procesarConversacion(msg, textoOriginal, versionAlRecibir, inicio
   let typingTimer = null;
   let typingActivo = false;
   let typingEnCurso = null;
+  let typingDesde = 0;
+  let typingErrorRegistrado = false;
+  async function enviarPresencia(estado) {
+    const chatId = chat?.id?._serialized || msg.from;
+    // El fork actual no espera la promesa interna de sendStateTyping.
+    return client.pupPage.evaluate(async (estado, chatId) => {
+      return await window.WWebJS.sendChatstate(estado, chatId);
+    }, estado, chatId);
+  }
   async function detenerTyping() {
     clearInterval(typingTimer);
     if (typingEnCurso) await typingEnCurso;
     if (typingActivo && chat) {
       typingActivo = false;
-      try { await chat.clearState(); } catch { /* presencia opcional */ }
+      try { await enviarPresencia("stop"); }
+      catch (error) { console.warn("[PanambiTyping] Error al finalizar:", error?.message || String(error)); }
     }
   }
   function renovarTyping() {
     if (!chat || typingEnCurso || !canalDisponible(versionAlRecibir)) return;
-    typingEnCurso = Promise.resolve().then(() => chat.sendStateTyping())
-      .then(() => { typingActivo = true; })
-      .catch(() => { /* no impedir la respuesta por un fallo de presencia */ })
+    typingEnCurso = Promise.resolve().then(() => enviarPresencia("typing"))
+      .then((resultado) => {
+        if (resultado === false) throw new Error("Presencia rechazada");
+        typingActivo = true;
+        if (!typingDesde) {
+          typingDesde = Date.now();
+          console.log("[PanambiTyping] Presencia completada en WhatsApp Web");
+        }
+      })
+      .catch((error) => {
+        if (!typingErrorRegistrado) {
+          typingErrorRegistrado = true;
+          console.warn("[PanambiTyping] Error de presencia:", error?.message || String(error));
+        }
+      })
       .finally(() => { typingEnCurso = null; });
   }
   try {
@@ -743,7 +765,8 @@ async function procesarConversacion(msg, textoOriginal, versionAlRecibir, inicio
 
     if (!canalDisponible(versionAlRecibir)) return;
     if (typingEnabled) {
-      try { chat = await msg.getChat(); } catch { /* presencia opcional */ }
+      try { chat = await msg.getChat(); }
+      catch (error) { console.warn("[PanambiTyping] Error obteniendo chat:", error?.message || String(error)); }
       renovarTyping();
       typingTimer = setInterval(() => {
         if (!canalDisponible(versionAlRecibir)) { void detenerTyping(); return; }
@@ -810,7 +833,10 @@ async function procesarConversacion(msg, textoOriginal, versionAlRecibir, inicio
       const variacion = process.env.PANAMBI_TYPING_RANDOM === "false" ? 1 : 0.85 + Math.random() * 0.3;
       const objetivo = Math.max(typingMin, Math.min(typingMax,
         Math.round((1500 + Array.from(String(respuesta)).length * 45) * variacion)));
-      const limite = inicio + objetivo;
+      // No contar la agrupación como tiempo de presencia visible.
+      const limite = Math.max(inicio + objetivo,
+        typingDesde ? typingDesde + Math.min(typingMax, Math.max(typingMin, 3000)) : 0);
+      console.log("[PanambiTyping] Delay restante:", Math.max(0, limite - Date.now()), "ms");
       while (Date.now() < limite && canalDisponible(versionAlRecibir)) {
         await esperar(Math.min(250, Math.max(0, limite - Date.now())));
       }
