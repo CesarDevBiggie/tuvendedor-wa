@@ -124,9 +124,16 @@ function registrarPanambiSocialFotos(client, opciones = {}) {
     return false; // Siempre falla cerrado si no logramos verificar.
   }
 
+  const comandoSocial = texto => /^#(?:PUBLICARMOTOS|RESUMEN|SIMULAR|PUBLICAR|CANCELAR|QUITAR|MODELO|REINTENTAR)(?:\s|$)/i.test(texto);
+
+  function nuevoLote(modo, inicio) {
+    return { modo, inicio, fotos: [], ocupado: false, resumido: false,
+      publicando: false, ejecutado: false, varianteInicial: crypto.randomInt(10) };
+  }
+
   async function diagnosticarComando(msg) {
     const texto = String(msg?.body || "").trim();
-    if (!/^#(?:PUBLICARMOTOS|RESUMEN|SIMULAR|PUBLICAR|CANCELAR|QUITAR|MODELO|REINTENTAR)(?:\s|$)/i.test(texto)) return;
+    if (!comandoSocial(texto)) return;
     const presente = (valor) => Boolean(String(valor || ""));
     logger.log("[PanambiSocial] Comando observado:", {
       comando: texto.toUpperCase(),
@@ -263,23 +270,46 @@ function registrarPanambiSocialFotos(client, opciones = {}) {
     const texto = String(msg.body || "").trim();
     let lote = lotes.get(numero);
 
+    const esComando = msg.type === "chat" && comandoSocial(texto);
+    if (msg.type !== "image" && !esComando) return;
+
+    if (lote && ahora - lote.inicio > DURACION_MS) {
+      lotes.delete(numero);
+      lote = null;
+      await avisar("La publicación anterior venció (3 horas). No se enviarán borradores vencidos.");
+    }
     if (/^#PUBLICARMOTOS$/i.test(texto) && msg.type === "chat") {
-      if (lote?.ocupado) return;
-      lote = { inicio: ahora, fotos: [], ocupado: false, resumido: false, publicando: false, ejecutado: false, varianteInicial: crypto.randomInt(10) };
+      if (lote && !lote.ejecutado) {
+        if (lote.modo === "LOTE") {
+          await avisar("Ya tenés un lote activo. Enviá flyers o consultá #RESUMEN.");
+        } else {
+          await avisar("Tenés un flyer individual pendiente. Usá #PUBLICAR o #CANCELAR antes de iniciar un lote.");
+        }
+        return;
+      }
+      lote = nuevoLote("LOTE", ahora);
       lotes.set(numero, lote);
       await avisar("Modo reconocimiento ACTIVADO. Podés enviar hasta 20 fotos juntas; las procesaré una por una sin saturar Ollama. Las no reconocidas se omiten y NO bloquean las válidas. Al finalizar, #RESUMEN, #SIMULAR y #PUBLICAR.");
       return;
     }
-    if (!lote) return;
-    if (ahora - lote.inicio > DURACION_MS) {
-      lotes.delete(numero);
-      await avisar("El lote venció (3 horas). Enviá #PUBLICARMOTOS para iniciar de nuevo.");
+    if (msg.type === "image") {
+      if (!lote || lote.ejecutado) {
+        lote = nuevoLote("INDIVIDUAL", ahora);
+        lotes.set(numero, lote);
+      } else if (lote.modo === "INDIVIDUAL" && lote.fotos.length) {
+        await avisar("Tenés un flyer individual pendiente. Usá #PUBLICAR o #CANCELAR antes de enviar otro. Para varias fotos, iniciá #PUBLICARMOTOS.");
+        return;
+      }
+    }
+    if (!lote) {
+      await avisar("No tenés publicaciones pendientes. Enviá un flyer directamente o #PUBLICARMOTOS para iniciar un lote.");
       return;
     }
     if (/^#CANCELAR$/i.test(texto) && msg.type === "chat") {
-      if (lote.ocupado) { await avisar("Estoy terminando la imagen actual. Reintentá #CANCELAR."); return; }
+      if (lote.ocupado || lote.publicando) { await avisar("Hay una operación en curso. Reintentá #CANCELAR."); return; }
+      if (lote.ejecutado) { await avisar("Esta publicación ya fue procesada. Cancelar no elimina posteos de las redes."); return; }
       lotes.delete(numero);
-      await avisar("Lote cancelado. No se publicó nada.");
+      await avisar("Publicación pendiente cancelada. No se enviará a las redes.");
       return;
     }
     const quitar = texto.match(/^#QUITAR\s+([\d,\s]+)$/i);
@@ -323,6 +353,7 @@ function registrarPanambiSocialFotos(client, opciones = {}) {
         await actualizarRegistro(nueva, modelo ? "CORREGIDA_MANUAL_PENDIENTE_APROBACION" : "REANALIZADA_PENDIENTE_APROBACION");
         lote.fotos[indice - 1] = nueva;
         lote.resumido = false;
+        if (lote.modo === "INDIVIDUAL") await avisar(`Texto corregido para redes:\n${nueva.textoPublicacion}`);
         await avisar(`✅ Foto ${indice}: ${[nueva.marca, nueva.modelo].filter(Boolean).join(" ")} — ${modelo ? "corregida desde catálogo" : "reanalizada"}. Revisá el flyer, su precio y cuotas impresas; enviá #RESUMEN y #SIMULAR antes de publicar.`);
       } catch (error) {
         logger.warn("[PanambiSocial] Corrección sin aplicar:", error?.response?.status || error?.message);
@@ -333,15 +364,15 @@ function registrarPanambiSocialFotos(client, opciones = {}) {
       return;
     }
     if (/^#RESUMEN$/i.test(texto) && msg.type === "chat") {
-      lote.resumido = true;
       await avisar(resumen(lote));
+      lote.resumido = true;
       return;
     }
     if (/^#(?:SIMULAR|PUBLICAR)$/i.test(texto) && msg.type === "chat") {
       const simulacion = /^#SIMULAR$/i.test(texto);
       if (!PUBLICACION_ACTIVA) { await avisar("Publicador deshabilitado en el bridge. No se publicó nada."); return; }
       if (lote.ocupado || lote.publicando) { await avisar("El lote está ocupado; no se envió otra publicación."); return; }
-      if (lote.ejecutado) { await avisar("Este lote ya fue procesado. No repetiré publicaciones. Iniciá otro con #PUBLICARMOTOS."); return; }
+      if (lote.ejecutado) { await avisar("Esta publicación ya fue procesada. No la repetiré. Enviá otro flyer o iniciá #PUBLICARMOTOS."); return; }
       if (!lote.resumido) { await avisar("Primero revisá el lote mediante #RESUMEN. No se publicó nada."); return; }
       const publicables = lote.fotos.map((foto, indice) => ({ foto, indice: indice + 1 })).filter(x => esPublicable(x.foto));
       if (!publicables.length) {
@@ -394,7 +425,10 @@ function registrarPanambiSocialFotos(client, opciones = {}) {
       }
       return;
     }
-    if (msg.type !== "image") return;
+    if (msg.type !== "image") {
+      await avisar("Comando incompleto. Consultá #RESUMEN o usá #MODELO 1 NOMBRE, #REINTENTAR 1, #QUITAR 1, #SIMULAR, #PUBLICAR o #CANCELAR.");
+      return;
+    }
     if (lote.fotos.length >= MAX_FOTOS) {
       await avisar(`Límite de ${MAX_FOTOS} imágenes por lote. Enviá #RESUMEN.`);
       return;
@@ -437,16 +471,24 @@ function registrarPanambiSocialFotos(client, opciones = {}) {
       lote.fotos.push(foto);
       lote.resumido = false;
       const numeroFoto = lote.fotos.length;
+      const total = lote.modo === "INDIVIDUAL" ? 1 : MAX_FOTOS;
       await avisar(foto.encontrada
-        ? anuncioParaWhatsApp(datos, numeroFoto, MAX_FOTOS)
-        : `⚠️ Foto ${numeroFoto}/${MAX_FOTOS}: ${foto.posibleModelo || "Modelo no identificado"}\n${foto.motivo}. No asigné otra moto por parecido. No se publicó nada.`);
+        ? anuncioParaWhatsApp(datos, numeroFoto, total)
+        : `⚠️ Foto ${numeroFoto}/${total}: ${foto.posibleModelo || "Modelo no identificado"}\n${foto.motivo}. No asigné otra moto por parecido. No se publicó nada.`);
+      if (lote.modo === "INDIVIDUAL" && esPublicable(foto)) {
+        // Mostrar el texto exacto que se enviará a Meta antes de autorizar.
+        await avisar(`Texto para redes:\n${foto.textoPublicacion}\n\nRevisá el flyer, precios y cuotas. #PUBLICAR para aprobar, #SIMULAR para probar o #CANCELAR.`);
+        lote.resumido = true;
+      } else if (lote.modo === "INDIVIDUAL") {
+        await avisar("El flyer requiere revisión. Consultá #RESUMEN, #MODELO 1 NOMBRE, #REINTENTAR 1 o #CANCELAR.");
+      }
     } catch (error) {
       const status = error?.response?.status;
       logger.error("[PanambiSocial] Error identificando imagen:", status || error?.code || error?.message);
       const detalle = status === 403 ? "Número propio no autorizado en PanambiSocial:AllowedPhones del backend." :
         status === 401 ? "La clave interna del bridge no coincide con la API." :
         "Fallo de identificación (Ollama o API). Revisá logs; no se publicó nada.";
-      if (flyerGuardado) {
+      if (flyerGuardado && !lote.fotos.some(f => f.flyer?.nombre === flyerGuardado.nombre)) {
         logger.warn("[PanambiSocial] Flyer conservado para revisión:", flyerGuardado.nombre);
         // Mantener una entrada inválida en el lote: se informa en #RESUMEN,
         // pero nunca bloquea los flyers que sí se identificaron.
@@ -460,7 +502,7 @@ function registrarPanambiSocialFotos(client, opciones = {}) {
           logger.error("[PanambiSocial] No se pudo registrar flyer fallido:", registroError?.message);
         }
       }
-      await avisar(`❌ ${detalle} El resto del lote continúa normalmente.`);
+      await avisar(`❌ ${detalle}${lote.modo === "LOTE" ? " El resto del lote continúa normalmente." : " Consultá #RESUMEN o #CANCELAR."}`);
     } finally {
       lote.ocupado = false;
     }
@@ -472,6 +514,8 @@ function registrarPanambiSocialFotos(client, opciones = {}) {
   let cola = Promise.resolve();
   let pendientes = 0;
   client.on("message_create", (msg) => {
+    if (msg?.fromMe !== true || (msg.type !== "image" &&
+        !(msg.type === "chat" && comandoSocial(String(msg.body || "").trim())))) return;
     // Cota de memoria: no acumular descargas ilimitadas cuando Ollama tarda.
     if (pendientes >= MAX_FOTOS + 8) {
       logger.warn("[PanambiSocial] Cola llena, se ignora mensaje excedente");
@@ -489,6 +533,7 @@ function registrarPanambiSocialFotos(client, opciones = {}) {
     cola = cola.then(() => procesar(msg, descarga)).catch((error) => {
       logger.error("[PanambiSocial] Error inesperado:", error?.message || String(error));
     }).finally(() => { pendientes--; });
+    return cola; // Permite esperar el procesamiento en pruebas sin alterar EventEmitter.
   });
   logger.log("[PanambiSocial] Listener preparado. Publicación por comando:", PUBLICACION_ACTIVA);
 }

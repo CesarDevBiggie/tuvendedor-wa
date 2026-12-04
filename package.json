@@ -7,7 +7,8 @@
     "start": "node app.js",
     "manager": "node manager.js",
     "dev": "node app.js",
-    "check": "node --check app.js && node --check manager.js && node --check seguimiento-routes.js"
+    "check": "node --check app.js && node --check manager.js && node --check seguimiento-routes.js && node --check panambi-social-fotos.js",
+    "test:panambi-social": "node --test tests/panambi-social.test.js"
   },
   "keywords": [],
   "author": "github:pedroslopez/whatsapp-web.js#webpack-exodus",
