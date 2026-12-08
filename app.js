@@ -15,6 +15,7 @@ const cors = require("cors");
 const { Client, LocalAuth } = require("whatsapp-web.js");
 
 const { registrarSeguimientoRoutes } = require("./seguimiento-routes");
+const { registrarSeguimientoInmobiliarioRoutes } = require("./seguimiento-inmobiliario-routes");
 const { registrarPanambiSocialFotos } = require("./panambi-social-fotos");
 
 // ============================================================
@@ -2335,6 +2336,19 @@ registrarSeguimientoRoutes({
   internalKey: TUVENDEDOR_INTERNAL_KEY,
   isReady: () =>
     whatsappReady && operativo && atencionAutomatica && !cambiandoConexion,
+});
+
+// Ruta y deduplicación nuevas; el envío existente de motos no se modifica.
+registrarSeguimientoInmobiliarioRoutes({
+  app,
+  client,
+  internalKey: TUVENDEDOR_INTERNAL_KEY,
+  isReady: () => whatsappReady && operativo && atencionAutomatica && !cambiandoConexion,
+  hayPendiente: (...ids) => {
+    const claves = new Set(ids.filter(Boolean).map(x => String(x).replace(/\D/g, "")));
+    return [...chatsPendientes.keys()].some(k => claves.has(String(k).replace(/\D/g, "")));
+  },
+  resolverLid: resolverTelefonoRealDesdeLid,
 });
 
 const server = app.listen(PORT, "0.0.0.0", () => {
