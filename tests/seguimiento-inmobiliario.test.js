@@ -89,3 +89,46 @@ test('no usa chat alternativo si LID verificado tiene respuesta nueva', async t 
   assert.equal((await x.invocar({ identificador: '123456789012345' })).code, 409);
   assert.equal(x.cantidad(), 0);
 });
+
+function lecturaAlternativa({ entrante = false, claveDistinta = false, cambio = false, errorFetch = false } = {}) {
+  let lecturas = 0;
+  return {
+    getChatById: async () => {
+      if (errorFetch) return { fetchMessages: async () => { throw new Error('serializacion mensaje'); } };
+      throw new Error('serializacion chat');
+    },
+    pupPage: { evaluate: async (fn, id) => {
+      lecturas++;
+      const fromMe = !(entrante || (cambio && lecturas > 1));
+      const ultimo = { id: { $1: 'ultimo', fromMe }, body: fromMe ? 'Menú anterior' : 'No', t: 100 };
+      const chat = { id: { $1: id }, t: 100, lastReceivedKey: { $1: claveDistinta ? 'otro' : 'ultimo' },
+        msgs: { getModelsArray: () => [ultimo] } };
+      global.window = { require: name => name === 'WAWebWidFactory' ? { createWid: v => v } : { Chat: { get: () => chat } } };
+      try { return await fn(id); } finally { delete global.window; }
+    } },
+  };
+}
+test('lectura alternativa verifica LID y formato $1 sin serializar chat', async t => {
+  const x = setup(t, { client: lecturaAlternativa(), config: { resolverLid: async () => telefono } });
+  assert.equal((await x.invocar({ identificador: '123456789012345' })).code, 200);
+  assert.equal(x.cantidad(), 1);
+});
+test('lectura alternativa recupera fallo de fetchMessages', async t => {
+  const x = setup(t, { client: lecturaAlternativa({ errorFetch: true }) });
+  assert.equal((await x.invocar()).code, 200);
+});
+test('lectura alternativa rechaza mensaje entrante', async t => {
+  const x = setup(t, { client: lecturaAlternativa({ entrante: true }) });
+  assert.equal((await x.invocar()).code, 409);
+  assert.equal(x.cantidad(), 0);
+});
+test('lectura alternativa rechaza colección sin extremo verificable', async t => {
+  const x = setup(t, { client: lecturaAlternativa({ claveDistinta: true }) });
+  assert.equal((await x.invocar()).code, 409);
+  assert.equal(x.cantidad(), 0);
+});
+test('lectura alternativa vuelve a validar antes de enviar', async t => {
+  const x = setup(t, { client: lecturaAlternativa({ cambio: true }) });
+  assert.equal((await x.invocar()).code, 409);
+  assert.equal(x.cantidad(), 0);
+});

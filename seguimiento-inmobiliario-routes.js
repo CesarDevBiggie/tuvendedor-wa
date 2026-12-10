@@ -24,7 +24,52 @@ function registrarSeguimientoInmobiliarioRoutes({ app, client, internalKey, isRe
   // Comparar únicamente diferencias de transporte, no palabras ni opciones.
   const contexto = (s) => normal(s).normalize("NFC").replace(/\r/g, "\n")
     .replace(/\u00a0/g, " ").replace(/[ \t]+(?=\n|$)/g, "").trim();
-  const idChat = (x) => x?._serialized || x?.id?._serialized || null;
+  const idChat = (x) => x?._serialized || x?.$1 || x?.id?._serialized || x?.id?.$1 || null;
+  // Lectura alternativa local al módulo: evita serializar el Chat/Message completo.
+  // Nunca busca un mensaje antiguo que coincida ni cambia de destinatario.
+  const leerUltimo = async (chatId) => {
+    let operacion = "getChatById";
+    try {
+      const chat = await client.getChatById(chatId);
+      if (!chat || chat.isGroup) return { motivo: "chat_no_disponible" };
+      operacion = "fetchMessages";
+      const mensajes = await chat.fetchMessages({ limit: 1 });
+      const ultimo = mensajes[mensajes.length - 1];
+      if (ultimo && !idChat(ultimo) && client.pupPage) throw new Error("ID de mensaje no disponible");
+      return { ultimo };
+    } catch (error) {
+      console.warn("[SeguimientoInmobiliario] Lectura API fallida", operacion,
+        error?.name, String(error?.message || error).slice(0, 300));
+      if (!client.pupPage?.evaluate) throw error;
+      const resultado = await client.pupPage.evaluate(async (id) => {
+        const clave = (x) => typeof x === "string" ? x :
+          (typeof x?._serialized === "string" ? x._serialized :
+           typeof x?.$1 === "string" ? x.$1 : null);
+        // Usar el chat existente, no crear otro ni cargar mensajes históricos.
+        const wid = window.require("WAWebWidFactory").createWid(id);
+        const chat = window.require("WAWebCollections").Chat.get(wid);
+        if (!chat || clave(chat.id) !== id || chat.groupMetadata || !/@(lid|c\.us)$/.test(id))
+          return { motivo: "chat_no_disponible" };
+        const modelos = chat.msgs?.getModelsArray?.();
+        if (!Array.isArray(modelos) || !modelos.length) return { motivo: "chat_sin_mensajes" };
+        const mensajes = modelos.filter(m => !m.isNotification);
+        if (!mensajes.length) return { motivo: "chat_sin_mensajes" };
+        // No elegir por texto: verificar el extremo de la colección con la
+        // clave de último mensaje del chat. Si no coincide, cancelar.
+        const ultimo = mensajes[mensajes.length - 1];
+        const ultimoId = clave(ultimo.id);
+        if (!ultimoId || clave(chat.lastReceivedKey) !== ultimoId ||
+            typeof ultimo.id?.fromMe !== "boolean" ||
+            !Number.isFinite(ultimo.t) || mensajes.some(m => !Number.isFinite(m.t) || m.t > ultimo.t) ||
+            (Number.isFinite(chat.t) && chat.t > ultimo.t))
+          return { motivo: "ultimo_mensaje_no_verificable" };
+        return { ultimo: { id: { _serialized: ultimoId }, fromMe: ultimo.id.fromMe,
+          body: typeof ultimo.body === "string" ? ultimo.body : "" } };
+      }, chatId);
+      console.info("[SeguimientoInmobiliario] Lectura alternativa", resultado?.motivo || "verificada");
+      return resultado || { motivo: "chat_no_disponible" };
+    }
+  };
   const guardar = () => {
     fs.mkdirSync(path.dirname(archivo), { recursive: true });
     const temp = `${archivo}.tmp`;
@@ -73,10 +118,8 @@ function registrarSeguimientoInmobiliarioRoutes({ app, client, internalKey, isRe
       for (const chatId of candidatos) {
         if (hayPendiente(telefono, identificador, chatId)) return rechazar(409, "El cliente está siendo atendido.");
         try {
-          const chat = await client.getChatById(chatId);
-          if (!chat || chat.isGroup) { motivos.push("chat_no_disponible"); continue; }
-          const mensajes = await chat.fetchMessages({ limit: 1 });
-          const ultimo = mensajes[mensajes.length - 1];
+          const { ultimo, motivo } = await leerUltimo(chatId);
+          if (motivo) { motivos.push(motivo); continue; }
           // Evita enviar sobre un chat que ya recibió una respuesta del cliente,
           // intervención humana o mensaje distinto del que esperaba el backend.
           if (!ultimo) motivos.push("chat_sin_mensajes");
@@ -97,9 +140,7 @@ function registrarSeguimientoInmobiliarioRoutes({ app, client, internalKey, isRe
         return rechazar(409, "Contexto no verificable: " + (motivos.join("; ") || "chat no encontrado"));
       }
       // Segunda lectura justo antes de reservar: no buscar coincidencias antiguas.
-      const chatActual = await client.getChatById(chatDestino);
-      const recientes = await chatActual.fetchMessages({ limit: 1 });
-      const actual = recientes[recientes.length - 1];
+      const { ultimo: actual } = await leerUltimo(chatDestino);
       if (!actual || actual.fromMe !== true || contexto(actual.body) !== contexto(esperado) ||
           (contextoId && idChat(actual) !== contextoId)) {
         console.warn("[SeguimientoInmobiliario] Contexto cambió antes del envío", id);
