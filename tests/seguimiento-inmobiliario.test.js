@@ -65,3 +65,27 @@ test('canal pausado no envía', async t => {
   assert.equal((await x.invocar()).code, 503);
   assert.equal(x.cantidad(), 0);
 });
+
+test('acepta diferencias de transporte sin cambiar contenido', async t => {
+  const x = setup(t, { client: { getChatById: async () => ({ fetchMessages: async () => [{ fromMe: true, body: 'Menu\u0301 anterior\u00a0\r\n' }] }) } });
+  assert.equal((await x.invocar()).code, 200);
+  assert.equal(x.cantidad(), 1);
+});
+test('diagnostica lectura fallida y no envía', async t => {
+  const x = setup(t, { client: { getChatById: async () => { throw new Error('fallo'); } } });
+  const r = await x.invocar();
+  assert.equal(r.code, 409);
+  assert.match(r.body.message, /lectura_fallida/);
+  assert.equal(x.cantidad(), 0);
+});
+test('no envía si el cliente responde entre verificaciones', async t => {
+  let lecturas = 0;
+  const x = setup(t, { client: { getChatById: async () => ({ fetchMessages: async () => [++lecturas === 1 ? { fromMe: true, body: 'Menú anterior' } : { fromMe: false, body: 'No' }] }) } });
+  assert.equal((await x.invocar()).code, 409);
+  assert.equal(x.cantidad(), 0);
+});
+test('no usa chat alternativo si LID verificado tiene respuesta nueva', async t => {
+  const x = setup(t, { config: { resolverLid: async () => telefono }, client: { getChatById: async id => ({ fetchMessages: async () => [id.endsWith('@lid') ? { fromMe: false, body: 'No' } : { fromMe: true, body: 'Menú anterior' }] }) } });
+  assert.equal((await x.invocar({ identificador: '123456789012345' })).code, 409);
+  assert.equal(x.cantidad(), 0);
+});
